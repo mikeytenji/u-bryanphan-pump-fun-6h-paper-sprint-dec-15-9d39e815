@@ -1,40 +1,47 @@
-// Reserve-boundary ladder for the pump.fun six-hour paper sprint.
+// Young-curve ladder, second cut, for the pump.fun six-hour sprint.
 //
-// Wire shape, in short: the harness opens with a hello carrying the
-// bankroll, the caps and the fee schedule. After that it streams one
-// batch per slot; every batch holds that slot's curve events, the
-// marks for coins we hold, and the fills of orders sent earlier. We
-// answer each batch with the orders decided on that slot, and those
-// orders fill a couple of slots later. Decisions only ever use data
-// already delivered, and nothing reads a clock or a random source,
-// so the same stream always produces the same orders.
+// The harness sends a hello (bankroll, caps, fees) and then one batch
+// per slot: that slot's curve events, marks for held coins, and the
+// fills of earlier orders. We reply with orders decided on that slot;
+// they fill two slots later. Only delivered data is used, and there
+// is no clock or randomness, so a replay always repeats exactly.
 //
-// Trading idea, built for a brand-new six-hour window rather than
-// for the published dev sample:
-//   * Entry ("seed") goes to very young curves that have already
-//     pulled in a meaningful real SOL reserve through a handful of
-//     distinct buyers, with the creator barely buying and never
-//     selling. That shape is an organic launch with real supply
-//     behind it: not a bundled rug, and not a late top either.
-//   * Size then concentrates. Every batch we add again at (nearly)
-//     the full per-batch reserve cap, mostly into the held curve
-//     whose recorded reserve is largest, once it has confirmed for
-//     a few dozen slots. A position may grow to a large share of
-//     current equity, so banked profit compounds into later ladders
-//     instead of sitting idle.
-//   * Weak seeds are cut fast: no several-fold reserve growth inside
-//     the progress window, a collapse from the recorded peak, or a
-//     long silence all trigger an exit. Exits are sliced so the
-//     proceeds of each slice stay inside the real reserve it fills
-//     against; one oversized sell would simply be refused.
-//   * Winners pay out the same way in reverse: once the recorded
-//     reserve is high (or the curve's real token side is drained),
-//     we skim a micro-chunk every batch, clamped to the reserve,
-//     banking profit while a core position rides toward completion.
-//   * If the main ladder touches too few coins, small probe round
-//     trips on liquid curves keep the distinct-coin guardrail fed,
-//     paced across the window, and a little cash is always held
-//     back so transaction fees never strand an exit.
+// What this version does differently from a plain momentum chase,
+// and why it should travel to a fresh six-hour window:
+//
+//   * Seeds are narrow on purpose. A curve must be at most 50 slots
+//     old, already hold 16-25 SOL of real reserve, have at most 11
+//     distinct non-creator buyers, a creator who bought almost
+//     nothing and never sold, and the current slot must be the one
+//     that pushed its reserve to a new peak. That is an organic
+//     launch still accelerating, not a bundled cluster (many buyers
+//     in slot zero) and not a curve that already ran to 40+ SOL
+//     before we could act. The seed itself is small (a fifth of the
+//     per-batch buy cap): it only reserves our place.
+//   * Size comes from adds, and adds are gated on freshness. Every
+//     batch we may add close to the full buy cap (97% of the 1%-of-
+//     reserve limit; a full 100% order is rejected once fees are
+//     counted against the cap), but only while the curve made a
+//     reserve peak within the last 100 slots, is at least 20 slots
+//     past our entry, and has not fallen below its seed reserve.
+//     Leader and followers obey the same freshness gate: pouring
+//     into a leader whose reserve stopped growing is how drawdowns
+//     happen. The deepest-reserve ladder may grow to the whole
+//     equity; followers are capped at a fifth, so banked profit
+//     compounds into the next ladder instead of sitting idle.
+//   * Exits are time-boxed, not dip-boxed. Reserve routinely dips
+//     25% mid-climb, so trailing stops on reserve kill winners.
+//     Instead: a ladder that has not reached 3.5x its seed reserve
+//     after 850 slots is closed, a collapse below half the recorded
+//     peak (after at least doubling) is closed, and silence closes
+//     it too. Winners instead pay out by skimming: once reserve is
+//     at least 58 SOL (or the real token side is drained), we sell
+//     2.8% of the bag every batch, each slice cut so its proceeds
+//     stay inside 85% of the real reserve it fills against.
+//   * Small probe round trips on liquid curves, paced by elapsed
+//     window share, keep the distinct-coin guardrail fed when the
+//     ladder touches too few coins. A little cash is always held
+//     back so fees never strand an exit.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
@@ -43,14 +50,11 @@ export interface Knobs {
   seedMaxAge: number;
   seedMinReserve: number;
   seedMaxReserve: number;
-  seedMinBuyers: number;
   seedMaxBuyers: number;
   seedMaxDevBuy: number;
   seedCapShare: number;
-  addEverySlots: number;
   addCapShare: number;
   addMinAge: number;
-  addReserveMult: number;
   addPeakWindow: number;
   addMaxPriceMult: number;
   leaderShare: number;
@@ -62,8 +66,6 @@ export interface Knobs {
   peakDropShare: number;
   skimShare: number;
   skimReserve: number;
-  skimChunks: number;
-  skimAndAdd: number;
   maxHoldSlots: number;
   staleSlots: number;
   maxLadders: number;
@@ -75,28 +77,23 @@ export interface Knobs {
 export const TUNED: Knobs = {
   seedMaxAge: 50,
   seedMinReserve: 16,
-  seedMaxReserve: 45,
-  seedMinBuyers: 1,
-  seedMaxBuyers: 10,
+  seedMaxReserve: 25,
+  seedMaxBuyers: 11,
   seedMaxDevBuy: 0.3,
-  seedCapShare: 0.5,
-  addEverySlots: 1,
-  addCapShare: 0.9,
+  seedCapShare: 0.2,
+  addCapShare: 0.97,
   addMinAge: 20,
-  addReserveMult: 1,
-  addPeakWindow: 250,
+  addPeakWindow: 100,
   addMaxPriceMult: 20,
   leaderShare: 1.0,
   followerShare: 0.2,
   exposureShare: 0.99,
   cashBuffer: 0.05,
   progressAge: 850,
-  progressMult: 2.5,
+  progressMult: 3.5,
   peakDropShare: 0.5,
-  skimShare: 0.015,
-  skimReserve: 55,
-  skimChunks: 1,
-  skimAndAdd: 0,
+  skimShare: 0.028,
+  skimReserve: 58,
   maxHoldSlots: 30000,
   staleSlots: 3000,
   maxLadders: 5,
@@ -124,9 +121,8 @@ interface Track {
 
 interface Ladder {
   openedSlot: number;
-  lastAddSlot: number;
-  leaving: boolean;
   seedReserve: number;
+  leaving: boolean;
 }
 
 export function buildBot(k: Knobs = TUNED): Bot {
@@ -162,6 +158,7 @@ export function buildBot(k: Knobs = TUNED): Bot {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const slot = batch.slot;
       const tradedNow = new Set<Pubkey>();
+
       for (const fill of batch.fills) {
         if (fill.status === 'filled' && fill.side === 'sell' && !fill.client_id.startsWith('_')) {
           finishedCoins.add(fill.mint);
@@ -210,8 +207,9 @@ export function buildBot(k: Knobs = TUNED): Bot {
       const txFee = Number(state.txFeeLamports()) / LAMPORTS;
       const cash = Number(state.cash) / LAMPORTS;
 
-      // Equity marks every held coin at what the curve would pay for
-      // the whole bag right now, fees included; sizing keys off it.
+      // Equity values each held bag at what the curve would pay for
+      // it whole right now, curve fee and tx fee included. All
+      // position caps key off this, so profit compounds.
       let equity = cash;
       for (const [mint, pos] of state.positions) {
         const mark = marks.get(mint);
@@ -234,10 +232,10 @@ export function buildBot(k: Knobs = TUNED): Bot {
         if (pending.order.side === 'buy') deployed += Number(pending.order.quote_lamports) / LAMPORTS;
       }
 
-      // Largest sell slice (by token count) whose proceeds stay
-      // within 85% of the real reserve: the curve refuses a sell
-      // that asks for more SOL than it really holds, so every exit
-      // and every skim is cut to fit before it is sent.
+      // Biggest slice of a bag whose proceeds stay within 85% of
+      // the curve's real reserve. The curve refuses a sell asking
+      // for more SOL than it really holds, so exits and skims are
+      // cut to fit before they are sent.
       const fittedSlice = (mint: Pubkey, tokenAmount: string, share: number): bigint => {
         const tokens = BigInt(tokenAmount);
         let slice = share >= 1 ? tokens : (tokens * BigInt(Math.round(share * 10000))) / 10000n;
@@ -257,7 +255,7 @@ export function buildBot(k: Knobs = TUNED): Bot {
       };
 
       // The leader is the held curve with the deepest recorded
-      // reserve; it gets the big share of equity, followers less.
+      // reserve; it alone may grow to the full equity cap.
       let leader: Pubkey | null = null;
       let leaderReserve = -1;
       for (const mint of ladders.keys()) {
@@ -297,27 +295,22 @@ export function buildBot(k: Knobs = TUNED): Bot {
           continue;
         }
 
+        // Harvest: at high reserve, skim a slice every batch and
+        // do not add back in the same reply.
         if ((endgame || t.reserveNow >= k.skimReserve) && orders.length < orderCap) {
-          // Several micro-chunks can ride in one reply: they fill in
-          // order against the same reserve boundary, so the harvest
-          // rate is not capped at one slice per slot. Optionally the
-          // ladder also adds back in the same reply, recycling the
-          // skimmed boundary into fresh size at once.
-          let skimmed = false;
-          for (let chunk = 0; chunk < k.skimChunks && orders.length < orderCap; chunk++) {
-            const slice = fittedSlice(mint, pos.token_amount, k.skimShare);
-            if (slice <= 0n) break;
+          const slice = fittedSlice(mint, pos.token_amount, k.skimShare);
+          if (slice > 0n) {
             orders.push({ side: 'sell', mint, token_amount: slice, max_slippage_bps: 10000 });
-            skimmed = true;
+            continue;
           }
-          if (skimmed && k.skimAndAdd < 1) continue;
         }
 
-        if (slot - ladder.lastAddSlot < k.addEverySlots || orders.length >= orderCap) continue;
+        // Adds: freshness-gated for leader and followers alike.
+        if (orders.length >= orderCap) continue;
         const isLeader = mint === leader;
         if (slot - ladder.openedSlot < k.addMinAge) continue;
-        if (t.reserveNow < ladder.seedReserve * k.addReserveMult) continue;
-        if (!isLeader && slot - t.peakSlot > k.addPeakWindow) continue;
+        if (t.reserveNow < ladder.seedReserve) continue;
+        if (slot - t.peakSlot > k.addPeakWindow) continue;
         if (t.devSold && !isLeader) continue;
         const priceNow = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
         const priceStart = t.startVirtualQuote > 0 ? (t.startVirtualQuote * LAMPORTS) / t.startVirtualTokens : priceNow;
@@ -338,7 +331,6 @@ export function buildBot(k: Knobs = TUNED): Bot {
         });
         freeCash -= amount + txFee;
         deployed += amount;
-        ladder.lastAddSlot = slot;
       }
 
       // Probes sell straight back out on the next batch they can.
@@ -354,7 +346,8 @@ export function buildBot(k: Knobs = TUNED): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
       }
 
-      // Fresh seeds, deepest reserve first among this slot's trades.
+      // Fresh seeds, deepest reserve first among this slot's
+      // trades, and only on the slot that made a new reserve peak.
       let openSlots = state.hello.caps.max_open_positions - state.committedPositionCount();
       const ranked = [...tradedNow].sort(
         (a, b) => (tracks.get(b)?.reserveNow ?? 0) - (tracks.get(a)?.reserveNow ?? 0),
@@ -365,12 +358,16 @@ export function buildBot(k: Knobs = TUNED): Bot {
         const curve = state.curves.get(mint);
         const t = tracks.get(mint);
         if (curve === undefined || curve.complete || t === undefined || t.bornSlot === null) continue;
+        if (t.peakSlot !== slot) continue;
         if (slot - t.bornSlot > k.seedMaxAge) continue;
         if (t.reserveNow < k.seedMinReserve || t.reserveNow > k.seedMaxReserve) continue;
-        if (t.buyers.size < k.seedMinBuyers || t.buyers.size > k.seedMaxBuyers) continue;
+        if (t.buyers.size < 1 || t.buyers.size > k.seedMaxBuyers) continue;
         if (t.devBought > k.seedMaxDevBuy || t.devSold) continue;
         const batchCapSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
-        let amount = Math.min(batchCapSol * k.seedCapShare, equity * k.exposureShare - deployed);
+        // A seed may dip slightly into the exposure headroom the
+        // adds must respect: reserving a place is cheap, and the
+        // freshness-gated adds decide later whether it earns size.
+        let amount = Math.min(batchCapSol * k.seedCapShare, equity * k.exposureShare - deployed + k.cashBuffer);
         if (amount > freeCash - txFee - k.cashBuffer) amount = freeCash - txFee - k.cashBuffer;
         if (amount < 0.002) continue;
         orders.push({
@@ -382,7 +379,7 @@ export function buildBot(k: Knobs = TUNED): Bot {
         freeCash -= amount + txFee;
         deployed += amount;
         openSlots -= 1;
-        ladders.set(mint, { openedSlot: slot, lastAddSlot: slot, leaving: false, seedReserve: t.reserveNow });
+        ladders.set(mint, { openedSlot: slot, seedReserve: t.reserveNow, leaving: false });
       }
 
       // Guardrail pacing: if finished coins lag the share of the
